@@ -1,0 +1,94 @@
+name: yayin
+run-name: "yayin ${{ inputs.uyan || inputs.etiket || github.event_name }}"
+# @sistemlideri paylaşım işi. Adımlar özel depoda; burada yalnız zamanlama var ve kayıtlara ayrıntı yazılmaz.
+# Saat: her çalışma bir sonrakini "bekle-N" ortamıyla (bekleme süresi N dakika) kurar; beklerken makine çalışmaz.
+# schedule saatler sonra gelebildiği için yalnız zincir koparsa yeniden başlatmaya yarar.
+on:
+  schedule:
+    - cron: "47 */3 * * *"
+  workflow_dispatch:
+    inputs:
+      ortam:
+        description: "Başlamadan önceki bekleme: hemen ya da bekle-N"
+        type: string
+        default: hemen
+      uyan:
+        description: "Uyanma saati (zincir kendisi yazar, elle çalıştırırken boş bırak)"
+        type: string
+        default: ""
+      deneme:
+        description: "Kaçıncı yeniden deneme (zincir kendisi yazar)"
+        type: string
+        default: "0"
+      etiket:
+        description: "Çalışmanın adı (isteğe bağlı)"
+        type: string
+        default: ""
+      id:
+        description: "Saatine bakmadan paylaşılacak öğe (takvimdeki id). Boş = normal çalışma"
+        type: string
+        default: ""
+      kuru:
+        description: "Kuru çalışma (hiçbir şey paylaşmaz)"
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  bekle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ${{ inputs.ortam || 'hemen' }}
+    steps:
+      - run: "true"
+
+  calis:
+    needs: bekle
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: write   # bir sonraki çalışmayı kurmak için
+    concurrency:
+      group: yayin
+      cancel-in-progress: false
+    env:
+      HAZIR: ${{ secrets.YAYIN_DEPO_ANAHTARI != '' && secrets.IG_TOKEN != '' && secrets.IG_USER_ID != '' }}
+    steps:
+      - if: env.HAZIR != 'true'
+        run: echo "kurulum bekleniyor"
+      - if: env.HAZIR == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          repository: dermnx/sistemlideri-yayin
+          ref: main
+          ssh-key: ${{ secrets.YAYIN_DEPO_ANAHTARI }}
+      - if: env.HAZIR == 'true'
+        env:
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          KAPAK_BASE: https://raw.githubusercontent.com/dermnx/sistemlideri-kapak/main
+          MEDYA_REPO: dermnx/sistemlideri-kapak
+          GH_TOKEN: ${{ github.token }}
+          GIRDI_ID: ${{ inputs.id }}
+          GIRDI_KURU: ${{ inputs.kuru }}
+          UYAN: ${{ inputs.uyan }}
+        run: ./calis.sh
+
+  yeniden:   # iş yarıda kaldıysa (ağ, makine arızası) zincir kopmasın: bekleyen çalışma yoksa giderek uzayan aralıkla yeniden dener
+    needs: [bekle, calis]
+    if: ${{ failure() && !inputs.kuru }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DENEME: ${{ inputs.deneme || '0' }}
+    steps:
+      - run: |
+          IS="repos/$GITHUB_REPOSITORY/actions/workflows/yayin.yml"
+          [ "$(gh api "$IS/runs?status=waiting" -q .total_count)" = 0 ] || { echo "saat zaten kurulu"; exit 0; }
+          ARA=(2 5 15 60 240); n=$((DENEME < 4 ? DENEME : 4))
+          gh api -X POST "$IS/dispatches" -f ref=main -f "inputs[ortam]=bekle-${ARA[$n]}" -f "inputs[deneme]=$((n + 1))"
+          echo "${ARA[$n]} dakika sonra yeniden denenecek"
